@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+程序/ffplay.exe
+程序/ffplay.exe.tmp.*
+ui_config.json
+脚本/ui_config.json
