@@ -1,4 +1,4 @@
-[中文](使用教程.md) | **English**
+[中文](使用教程.md) | **English** · [← Back to README](README_EN.md)
 
 # TopStar2 Studio User Guide
 
@@ -31,7 +31,7 @@ To install into the game, place both `.pak` files inside `Music\<song_name>\` an
 ### Interface & Controls
 
 - **Top Bar Toggles:** Switch between **`中文 / EN`** and **Light / Dark (`☀ / ☾`)** themes in real time from the top-right pills. Preferences are saved automatically to `脚本\ui_config.json`.
-- **Open PAK / AssetBundle (`Ctrl+O`):** Open a main or preview pack. You can also drop another pack anywhere onto the window at any time to switch songs.
+- **Open PAK / AssetBundle (`Ctrl+O`) & Built-in Picker:** All open, unpack-folder, extract, and replace file/folder dialogs use the built-in Style C zero-lag picker modal (with Quick Access + auto-detected `TopStar2 Music`, clickable breadcrumbs, editable path bar, live filename filtering, overwrite confirmation, and a **System Dialog…** fallback button). You can also drop another pack anywhere onto the window at any time to switch songs.
 - **Unpack PAK:** Extracts `.assetbundle` files from both the main pack and adjacent preview pack into sibling `upack` folders.
 - **Extract Chart:** Select a difficulty row first, then export its `.xml` chart file.
 - **Extract Full Audio / Extract Preview Audio:** Export embedded Ogg or Wav audio (preview buttons are hidden when no preview pack is present).

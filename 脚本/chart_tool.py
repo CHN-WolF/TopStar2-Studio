@@ -1401,6 +1401,10 @@ class Api:
         self._last_dir = str(ROOT.parent)
         self._cover_cache_key: tuple[int, int] | None = None
         self._cover_cache_url: str = ""
+        self._picker_lock = threading.Lock()
+        self._picker_event: threading.Event | None = None
+        self._picker_req_id: str | None = None
+        self._picker_result: dict | None = None
 
     def _attach_window(self, window) -> None:
         self._window = window
@@ -1429,7 +1433,280 @@ class Api:
             payload["selectIndex"] = select_index
         self._emit("state", payload)
 
-    def _open_file_dialog(
+    @staticmethod
+    def _parse_file_types(file_types: tuple[str, ...]) -> list[dict]:
+        parsed: list[dict] = []
+        for raw in file_types or ():
+            label = str(raw).strip()
+            if not label:
+                continue
+            exts: list[str] = []
+            m = re.search(r"\(([^()]+)\)", label)
+            if m:
+                tokens = [tok.strip().lower() for tok in m.group(1).split(";") if tok.strip()]
+                if any(tok in ("*.*", "*") for tok in tokens):
+                    exts = []
+                else:
+                    for tok in tokens:
+                        if tok.startswith("*."):
+                            exts.append(tok[1:])
+                        elif tok.startswith("."):
+                            exts.append(tok)
+            parsed.append({"label": label, "exts": exts})
+        if not parsed:
+            parsed.append({"label": f"{t('全部')} (*.*)", "exts": []})
+        return parsed
+
+    @staticmethod
+    def _list_windows_drives() -> list[dict]:
+        drives: list[dict] = []
+        if sys.platform != "win32":
+            return [{"letter": "/", "path": "/", "label": "/"}]
+        try:
+            k32 = ctypes.windll.kernel32
+            mask = int(k32.GetLogicalDrives())
+            for i in range(26):
+                if not (mask & (1 << i)):
+                    continue
+                letter = chr(ord("A") + i)
+                root = f"{letter}:\\"
+                dtype = int(k32.GetDriveTypeW(root))
+                if dtype not in (2, 3, 4, 6):
+                    continue
+                vol_name = ""
+                if dtype in (2, 3, 6):
+                    try:
+                        buf = ctypes.create_unicode_buffer(128)
+                        if k32.GetVolumeInformationW(root, buf, 128, None, None, None, None, 0):
+                            vol_name = buf.value.strip()
+                    except Exception:
+                        vol_name = ""
+                drives.append({
+                    "letter": f"{letter}:",
+                    "path": root,
+                    "label": vol_name,
+                    "driveType": dtype,
+                })
+        except Exception:
+            pass
+        return drives
+
+    @staticmethod
+    def _get_user_shell_folder(reg_name: str, fallback: Path) -> Path:
+        if sys.platform == "win32":
+            try:
+                import winreg
+
+                with winreg.OpenKey(
+                    winreg.HKEY_CURRENT_USER,
+                    r"Software\Microsoft\Windows\CurrentVersion\Explorer\User Shell Folders",
+                ) as key:
+                    raw, _ = winreg.QueryValueEx(key, reg_name)
+                    if raw:
+                        expanded = Path(os.path.expandvars(str(raw)))
+                        if expanded.is_dir():
+                            return expanded
+            except Exception:
+                pass
+        return fallback
+
+    def browse_fs(
+        self,
+        path: str | None = None,
+        exts: list[str] | None = None,
+        mode: str = "open",
+    ) -> dict:
+        """Browse local folders & filtered files for the built-in WebUI picker."""
+        drives = self._list_windows_drives()
+        ext_set = {str(e).lower() for e in (exts or []) if str(e).strip()}
+
+        places: list[dict] = []
+        seen_places: set[str] = set()
+
+        def _add_place(key_label: str, p: Path | None) -> None:
+            if p is None:
+                return
+            try:
+                rp = p.resolve()
+                if not rp.is_dir():
+                    return
+                low = str(rp).lower()
+                if low in seen_places:
+                    return
+                seen_places.add(low)
+                places.append({"labelKey": key_label, "path": str(rp)})
+            except OSError:
+                pass
+
+        for cand_music in (
+            ROOT.parent / "TopStar2" / "Music",
+            ROOT.parent.parent / "TopStar2" / "Music",
+        ):
+            if cand_music.is_dir():
+                _add_place("TopStar2 曲库", cand_music)
+                break
+        if self._last_dir and os.path.isdir(self._last_dir):
+            _add_place("当前目录", Path(self._last_dir))
+        _add_place("工具所在目录", ROOT.parent)
+        home = Path.home()
+        _add_place("桌面", self._get_user_shell_folder("Desktop", home / "Desktop"))
+        _add_place(
+            "下载",
+            self._get_user_shell_folder("{374DE290-123F-4565-9164-39C4925E467B}", home / "Downloads"),
+        )
+        _add_place("文档", self._get_user_shell_folder("Personal", home / "Documents"))
+
+        raw = (path or "").strip()
+        if raw == "__computer__":
+            return {
+                "ok": True,
+                "isComputer": True,
+                "path": "",
+                "parent": "",
+                "breadcrumbs": [],
+                "places": places,
+                "drives": drives,
+                "entries": [
+                    {
+                        "name": f"{d['label']} ({d['letter']})" if d["label"] else d["letter"],
+                        "path": d["path"],
+                        "isDir": True,
+                        "isDrive": True,
+                        "sizeText": "",
+                        "ext": "",
+                    }
+                    for d in drives
+                ],
+                "errorCode": "",
+            }
+
+        target: Path | None = None
+        if raw:
+            cand = Path(raw)
+            if cand.is_dir():
+                target = cand.resolve()
+            elif cand.is_file() and cand.parent.is_dir():
+                target = cand.parent.resolve()
+            else:
+                return {"ok": False, "code": "not_found", "path": raw}
+        else:
+            if self._last_dir and os.path.isdir(self._last_dir):
+                target = Path(self._last_dir).resolve()
+            elif ROOT.parent.is_dir():
+                target = ROOT.parent.resolve()
+            elif drives:
+                target = Path(drives[0]["path"])
+            else:
+                target = home
+
+        skip_names = {
+            "$recycle.bin",
+            "system volume information",
+            "config.msi",
+            "recovery",
+            "msocache",
+            "$windows.~bt",
+            "$windows.~ws",
+        }
+        folder_entries: list[dict] = []
+        file_entries: list[dict] = []
+        error_code = ""
+        try:
+            with os.scandir(target) as it:
+                for entry in it:
+                    name = entry.name
+                    if not name or name.lower() in skip_names or name.startswith("."):
+                        continue
+                    try:
+                        is_dir = entry.is_dir(follow_symlinks=True)
+                    except OSError:
+                        continue
+                    if is_dir:
+                        folder_entries.append({
+                            "name": name,
+                            "path": entry.path,
+                            "isDir": True,
+                            "isDrive": False,
+                            "sizeText": "",
+                            "ext": "",
+                        })
+                    elif mode != "folder":
+                        ext = Path(name).suffix.lower()
+                        if ext_set and ext not in ext_set:
+                            continue
+                        try:
+                            sz = entry.stat().st_size
+                            sz_text = format_size(sz)
+                        except OSError:
+                            sz_text = ""
+                        file_entries.append({
+                            "name": name,
+                            "path": entry.path,
+                            "isDir": False,
+                            "isDrive": False,
+                            "sizeText": sz_text,
+                            "ext": ext.lstrip(".").upper(),
+                        })
+        except PermissionError:
+            error_code = "access_denied"
+        except OSError:
+            error_code = "read_error"
+
+        folder_entries.sort(key=lambda e: e["name"].lower())
+        file_entries.sort(key=lambda e: e["name"].lower())
+
+        breadcrumbs: list[dict] = []
+        parts = target.parts
+        if parts:
+            acc = Path(parts[0])
+            breadcrumbs.append({"label": parts[0].rstrip("\\") or parts[0], "path": str(acc)})
+            for part in parts[1:]:
+                acc = acc / part
+                breadcrumbs.append({"label": part, "path": str(acc)})
+
+        parent_str = str(target.parent) if target.parent != target else "__computer__"
+        return {
+            "ok": True,
+            "isComputer": False,
+            "path": str(target),
+            "parent": parent_str,
+            "breadcrumbs": breadcrumbs,
+            "places": places,
+            "drives": drives,
+            "entries": folder_entries + file_entries,
+            "errorCode": error_code,
+        }
+
+    def check_save_target(self, directory: str, filename: str, default_ext: str = "") -> dict:
+        """Resolve save path and report whether the target file already exists."""
+        d_str = (directory or "").strip()
+        f_str = (filename or "").strip()
+        if not d_str or d_str == "__computer__" or not os.path.isdir(d_str):
+            return {"ok": False, "code": "not_dir"}
+        if not f_str or any(ch in f_str for ch in '\\/:*?"<>|'):
+            return {"ok": False, "code": "invalid_name"}
+        p = Path(d_str) / f_str
+        if default_ext and not p.suffix:
+            ext = default_ext if default_ext.startswith(".") else "." + default_ext
+            p = Path(str(p) + ext)
+        return {
+            "ok": True,
+            "path": str(p.resolve()),
+            "filename": p.name,
+            "exists": p.is_file(),
+        }
+
+    def resolve_file_picker(self, req_id: str, payload: dict | None = None) -> dict:
+        """Complete a pending in-app file/folder picker request."""
+        if not req_id or req_id != self._picker_req_id:
+            return {"ok": False}
+        self._picker_result = dict(payload or {})
+        ev = self._picker_event
+        if ev is not None:
+            ev.set()
+        return {"ok": True}
+
+    def _open_native_file_dialog(
         self,
         dialog_type: int,
         directory: str = "",
@@ -1456,19 +1733,92 @@ class Api:
         native = getattr(win, "native", None)
         if native is not None and getattr(native, "InvokeRequired", False):
             try:
-                from System import Func, Object
+                from System import Action
 
+                done = threading.Event()
                 box = [None]
 
                 def _sta_call():
-                    box[0] = _invoke_dialog()
-                    return None
+                    try:
+                        if not getattr(native, "IsDisposed", False):
+                            box[0] = _invoke_dialog()
+                    finally:
+                        done.set()
 
-                native.Invoke(Func[Object](_sta_call))
+                native.BeginInvoke(Action(_sta_call))
+                done.wait()
                 return box[0]
             except Exception:
                 pass
         return _invoke_dialog()
+
+    def _open_file_dialog(
+        self,
+        dialog_type: int,
+        directory: str = "",
+        allow_multiple: bool = False,
+        save_filename: str = "",
+        file_types: tuple[str, ...] = (),
+    ):
+        """Open smooth built-in WebUI file/folder picker (bypasses Windows 10 1000Hz drag lag)."""
+        win = self._window
+        if win is None:
+            return None
+        chosen_dir = directory or self._last_dir
+        if not chosen_dir or not os.path.isdir(chosen_dir):
+            chosen_dir = str(ROOT.parent)
+
+        save_enum = self._dialog_enum("SAVE")
+        folder_enum = self._dialog_enum("FOLDER")
+        if dialog_type == save_enum:
+            mode = "save"
+        elif dialog_type == folder_enum:
+            mode = "folder"
+        else:
+            mode = "open"
+
+        if not self._picker_lock.acquire(blocking=False):
+            return None
+
+        use_native = False
+        chosen_path: str | None = None
+        try:
+            req_id = uuid.uuid4().hex
+            ev = threading.Event()
+            self._picker_req_id = req_id
+            self._picker_event = ev
+            self._picker_result = None
+
+            self._emit("file_picker_open", {
+                "reqId": req_id,
+                "mode": mode,
+                "directory": chosen_dir,
+                "saveFilename": save_filename or "",
+                "filters": self._parse_file_types(file_types),
+            })
+            ev.wait()
+            res = self._picker_result or {}
+            if res.get("useNative"):
+                use_native = True
+            elif not res.get("cancelled") and res.get("path"):
+                chosen_path = str(res["path"])
+        finally:
+            self._picker_event = None
+            self._picker_req_id = None
+            self._picker_result = None
+            self._picker_lock.release()
+
+        if use_native:
+            return self._open_native_file_dialog(
+                dialog_type,
+                directory=chosen_dir,
+                allow_multiple=allow_multiple,
+                save_filename=save_filename,
+                file_types=file_types,
+            )
+        if chosen_path:
+            return (chosen_path,)
+        return None
 
     def _dialog_enum(self, name: str) -> int:
         import webview
@@ -1647,6 +1997,10 @@ class Api:
         return {"maximized": self._is_maximized}
 
     def win_close(self) -> None:
+        ev = self._picker_event
+        if ev is not None:
+            self._picker_result = {"cancelled": True}
+            ev.set()
         self.stop_audio()
         if self._window is not None:
             self._window.destroy()
@@ -3952,6 +4306,289 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     gap: 8px;
   }
 
+  /* Built-in In-App File/Folder Picker Modal (Zero OS Explorer 1000Hz Drag Lag) */
+  #filePickerBackdrop {
+    z-index: 240;
+  }
+  .fp-modal-card {
+    width: 100%;
+    max-width: 780px;
+    height: 540px;
+    max-height: 84vh;
+    background: var(--surface-card);
+    border: 1px solid var(--card-border);
+    border-radius: var(--radius-lg);
+    box-shadow: var(--toast-shadow);
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    animation: toastIn 180ms cubic-bezier(0.22, 1, 0.36, 1);
+  }
+  .fp-head {
+    padding: 12px 16px;
+    border-bottom: 1px solid var(--divider);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-shrink: 0;
+  }
+  .fp-nav {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 10px 14px 6px;
+    flex-shrink: 0;
+  }
+  .fp-up-btn {
+    width: 30px;
+    height: 30px;
+    padding: 0;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .fp-path-input {
+    flex: 1;
+    min-width: 0;
+    height: 30px;
+    font-size: var(--text-sm);
+    user-select: text;
+  }
+  .fp-filter-input {
+    width: 168px;
+    height: 30px;
+    font-size: var(--text-sm);
+    flex-shrink: 0;
+    user-select: text;
+  }
+  .fp-crumbs {
+    display: flex;
+    align-items: center;
+    gap: 2px;
+    padding: 0 14px 8px;
+    border-bottom: 1px solid var(--divider);
+    overflow-x: auto;
+    overflow-y: hidden;
+    scrollbar-width: none;
+    flex-shrink: 0;
+  }
+  .fp-crumbs::-webkit-scrollbar {
+    display: none;
+  }
+  .fp-crumb {
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    padding: 3px 6px;
+    border-radius: var(--radius-xs);
+    cursor: pointer;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .fp-crumb:hover {
+    background: var(--surface-subtle);
+    color: var(--text-primary);
+  }
+  .fp-crumb.active {
+    color: var(--text-primary);
+    font-weight: 600;
+  }
+  .fp-crumb-sep {
+    color: var(--text-muted);
+    font-size: 11px;
+    flex-shrink: 0;
+  }
+  .fp-split {
+    flex: 1;
+    min-height: 0;
+    display: flex;
+  }
+  .fp-sidebar {
+    width: 178px;
+    flex-shrink: 0;
+    border-right: 1px solid var(--divider);
+    background: var(--surface-table-head);
+    padding: 8px 6px;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .fp-side-section {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-muted);
+    padding: 6px 8px 3px;
+    letter-spacing: 0.02em;
+  }
+  .fp-side-item {
+    width: 100%;
+    border: none;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: var(--text-sm);
+    padding: 6px 8px;
+    border-radius: var(--radius-sm);
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    text-align: left;
+    cursor: pointer;
+  }
+  .fp-side-item:hover {
+    background: var(--surface-subtle);
+    color: var(--text-primary);
+  }
+  .fp-side-item.active {
+    background: var(--accent-soft);
+    color: var(--accent-text);
+    font-weight: 500;
+  }
+  .fp-side-item span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fp-side-item svg {
+    flex-shrink: 0;
+    opacity: 0.82;
+  }
+  .fp-list-wrap {
+    flex: 1;
+    min-width: 0;
+    overflow-y: auto;
+    padding: 6px;
+  }
+  .fp-list {
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+  }
+  .fp-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 7px 10px;
+    border-radius: var(--radius-sm);
+    border: 1px solid transparent;
+    cursor: pointer;
+    color: var(--text-primary);
+    font-size: var(--text-base);
+  }
+  .fp-row:hover {
+    background: var(--row-hover);
+  }
+  .fp-row.selected {
+    background: var(--accent-soft);
+    border-color: var(--accent-border);
+  }
+  .fp-row-main {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+  }
+  .fp-row-icon {
+    flex-shrink: 0;
+    display: inline-flex;
+    align-items: center;
+    color: var(--text-muted);
+  }
+  .fp-row-icon.is-dir {
+    color: var(--accent-text);
+  }
+  .fp-row-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .fp-row-meta {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    flex-shrink: 0;
+    font-size: var(--text-xs);
+    color: var(--text-muted);
+  }
+  .fp-ext-pill {
+    padding: 1px 6px;
+    border-radius: var(--radius-xs);
+    background: var(--neutral-pill-bg);
+    color: var(--neutral-pill-text);
+    font-size: 10.5px;
+    font-weight: 500;
+  }
+  .fp-empty {
+    padding: 44px 18px;
+    text-align: center;
+    color: var(--text-muted);
+    font-size: var(--text-sm);
+  }
+  .fp-save-row {
+    padding: 8px 14px;
+    border-top: 1px solid var(--divider);
+    background: var(--surface-table-head);
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .fp-save-row.hidden {
+    display: none;
+  }
+  .fp-save-label {
+    font-size: var(--text-sm);
+    color: var(--text-secondary);
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
+  .fp-filename-input {
+    flex: 1;
+    min-width: 0;
+    height: 30px;
+    font-size: var(--text-sm);
+    user-select: text;
+  }
+  .fp-foot {
+    padding: 10px 14px;
+    border-top: 1px solid var(--divider);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-shrink: 0;
+  }
+  .fp-foot-left {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    min-width: 0;
+    flex: 1;
+  }
+  .fp-foot-right {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-shrink: 0;
+  }
+  .fp-ext-select {
+    height: 30px;
+    max-width: 240px;
+    padding: 0 8px;
+    border-radius: var(--radius-sm);
+    border: 1px solid var(--card-border);
+    background: var(--surface-card);
+    color: var(--text-secondary);
+    font-size: var(--text-xs);
+    outline: none;
+    cursor: pointer;
+  }
+  .fp-ext-select:focus {
+    border-color: var(--accent);
+  }
+
   /* Busy Spinner */
   .spin {
     animation: spin 0.9s linear infinite;
@@ -4365,6 +5002,50 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
 
   <!-- Toast Notifications -->
   <div id="toastStack" class="toast-stack" role="region" aria-live="polite"></div>
+
+  <!-- Built-in In-App File & Folder Picker Modal -->
+  <div id="filePickerBackdrop" class="modal-backdrop hidden" onclick="if (event.target === this) cancelFilePicker()">
+    <div class="fp-modal-card" role="dialog" aria-modal="true" aria-labelledby="fpTitle">
+      <div class="fp-head">
+        <span id="fpTitle" class="modal-title"></span>
+        <button class="win-btn" onclick="cancelFilePicker()" aria-label="Close">
+          <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round">
+            <line x1="2.5" y1="2.5" x2="9.5" y2="9.5"/><line x1="9.5" y1="2.5" x2="2.5" y2="9.5"/>
+          </svg>
+        </button>
+      </div>
+      <div class="fp-nav">
+        <button id="fpUpBtn" type="button" class="btn btn-secondary fp-up-btn" onclick="fpGoUp()" data-i18n-title="上一级 (Backspace)" title="上一级 (Backspace)">
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="5 12 12 5 19 12"/></svg>
+        </button>
+        <input id="fpPathInput" class="input mono fp-path-input" type="text" autocomplete="off" spellcheck="false" />
+        <button id="fpGoBtn" type="button" class="btn btn-secondary" style="height:30px;padding:0 10px" onclick="fpGoTypedPath()" data-i18n="前往">前往</button>
+        <input id="fpFilterInput" class="input fp-filter-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="筛选当前目录…" placeholder="筛选当前目录…" />
+      </div>
+      <div id="fpCrumbs" class="fp-crumbs"></div>
+      <div class="fp-split">
+        <aside id="fpSidebar" class="fp-sidebar"></aside>
+        <div id="fpListWrap" class="fp-list-wrap" onclick="if (event.target === this || event.target.id === 'fpList') fpSelectEntry('')">
+          <div id="fpList" class="fp-list" role="listbox"></div>
+          <div id="fpEmpty" class="fp-empty hidden"></div>
+        </div>
+      </div>
+      <div id="fpSaveRow" class="fp-save-row hidden">
+        <label for="fpFilenameInput" class="fp-save-label" data-i18n="文件名">文件名</label>
+        <input id="fpFilenameInput" class="input mono fp-filename-input" type="text" autocomplete="off" spellcheck="false" data-i18n-placeholder="输入文件名…" placeholder="输入文件名…" />
+      </div>
+      <div class="fp-foot">
+        <div class="fp-foot-left">
+          <button id="fpNativeBtn" type="button" class="btn btn-ghost" style="height:30px;padding:0 9px;font-size:12px" onclick="fpSwitchToNative()" data-i18n="系统弹窗…">系统弹窗…</button>
+          <select id="fpExtSelect" class="fp-ext-select" onchange="fpOnExtChange()"></select>
+        </div>
+        <div class="fp-foot-right">
+          <button type="button" class="btn btn-secondary" onclick="cancelFilePicker()" data-i18n="取消">取消</button>
+          <button id="fpConfirmBtn" type="button" class="btn btn-primary" onclick="confirmFilePicker()" data-i18n="打开">打开</button>
+        </div>
+      </div>
+    </div>
+  </div>
 
   <!-- Theme-Matched Confirmation Modal -->
   <div id="modalBackdrop" class="modal-backdrop hidden" onclick="if (event.target === this) closeModal()">
@@ -5070,10 +5751,340 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
     restoreModalFocus();
   }
 
+  // --- Built-in In-App File & Folder Picker Controller ---
+
+  const fpState = {
+    open: false,
+    reqId: null,
+    mode: 'open',
+    isComputer: false,
+    currentPath: '',
+    parentPath: '',
+    selectedPath: '',
+    selectedIsDir: false,
+    filters: [],
+    filterIdx: 0,
+    searchText: '',
+    breadcrumbs: [],
+    places: [],
+    drives: [],
+    entries: [],
+    errorCode: '',
+  };
+
+  function fpActiveExts() {
+    const f = fpState.filters[fpState.filterIdx];
+    return (f && Array.isArray(f.exts)) ? f.exts : [];
+  }
+
+  function fpDefaultExt() {
+    const exts = fpActiveExts();
+    return exts.length ? exts[0] : '';
+  }
+
+  function fpVisibleEntries() {
+    const kw = (fpState.searchText || '').trim().toLowerCase();
+    if (!kw) return fpState.entries;
+    return fpState.entries.filter(e => (e.name || '').toLowerCase().includes(kw));
+  }
+
+  function fpCloseUi() {
+    fpState.open = false;
+    document.getElementById('filePickerBackdrop').classList.add('hidden');
+    restoreModalFocus();
+  }
+
+  async function fpFinish(payload) {
+    const reqId = fpState.reqId;
+    fpState.reqId = null;
+    fpCloseUi();
+    if (reqId && window.pywebview && window.pywebview.api && window.pywebview.api.resolve_file_picker) {
+      await window.pywebview.api.resolve_file_picker(reqId, payload);
+    }
+  }
+
+  function cancelFilePicker() {
+    if (!fpState.open) return;
+    fpFinish({ cancelled: true });
+  }
+
+  function fpSwitchToNative() {
+    if (!fpState.open) return;
+    fpFinish({ useNative: true });
+  }
+
+  function fpGoUp() {
+    if (fpState.parentPath) fpLoadPath(fpState.parentPath);
+  }
+
+  function fpGoTypedPath() {
+    const val = (document.getElementById('fpPathInput').value || '').trim();
+    if (val) fpLoadPath(val);
+  }
+
+  function fpOnExtChange() {
+    const sel = document.getElementById('fpExtSelect');
+    fpState.filterIdx = Math.max(0, parseInt(sel.value, 10) || 0);
+    fpLoadPath(fpState.isComputer ? '__computer__' : fpState.currentPath);
+  }
+
+  function fpSelectEntry(path, isDir = false, name = '') {
+    fpState.selectedPath = path || '';
+    fpState.selectedIsDir = !!isDir;
+    const selLow = fpState.selectedPath.toLowerCase();
+    document.querySelectorAll('#fpList .fp-row').forEach(el => {
+      const hit = !!selLow && (el.dataset.path || '').toLowerCase() === selLow;
+      el.classList.toggle('selected', hit);
+      el.setAttribute('aria-selected', hit ? 'true' : 'false');
+    });
+    if (fpState.mode === 'save' && !isDir && name) {
+      document.getElementById('fpFilenameInput').value = name;
+    }
+  }
+
+  function renderFilePicker() {
+    if (!fpState.open) return;
+    const titleKey = fpState.mode === 'save' ? '保存文件' : (fpState.mode === 'folder' ? '选择文件夹' : '选择文件');
+    const okKey = fpState.mode === 'save' ? '保存' : (fpState.mode === 'folder' ? '选择此文件夹' : '打开');
+    document.getElementById('fpTitle').textContent = tr(titleKey);
+    document.getElementById('fpConfirmBtn').textContent = tr(okKey);
+
+    const pathInput = document.getElementById('fpPathInput');
+    pathInput.value = fpState.isComputer ? '' : fpState.currentPath;
+    pathInput.placeholder = fpState.isComputer ? tr('此电脑') : '';
+    document.getElementById('fpUpBtn').disabled = fpState.isComputer || !fpState.parentPath;
+
+    const saveRow = document.getElementById('fpSaveRow');
+    saveRow.classList.toggle('hidden', fpState.mode !== 'save');
+
+    const extSel = document.getElementById('fpExtSelect');
+    extSel.classList.toggle('hidden', fpState.mode === 'folder' || !fpState.filters.length);
+    extSel.innerHTML = '';
+    fpState.filters.forEach((f, idx) => {
+      const opt = document.createElement('option');
+      opt.value = String(idx);
+      opt.textContent = f.label;
+      if (idx === fpState.filterIdx) opt.selected = true;
+      extSel.appendChild(opt);
+    });
+
+    // Breadcrumbs
+    const crumbs = document.getElementById('fpCrumbs');
+    crumbs.innerHTML = '';
+    const addCrumb = (label, path, isActive) => {
+      const b = document.createElement('button');
+      b.type = 'button';
+      b.className = `fp-crumb ${isActive ? 'active' : ''}`;
+      b.textContent = label;
+      b.addEventListener('click', () => fpLoadPath(path));
+      crumbs.appendChild(b);
+    };
+    addCrumb(tr('此电脑'), '__computer__', fpState.isComputer);
+    fpState.breadcrumbs.forEach((c, idx) => {
+      const sep = document.createElement('span');
+      sep.className = 'fp-crumb-sep';
+      sep.textContent = '›';
+      crumbs.appendChild(sep);
+      addCrumb(c.label, c.path, !fpState.isComputer && idx === fpState.breadcrumbs.length - 1);
+    });
+    crumbs.scrollLeft = crumbs.scrollWidth;
+
+    // Sidebar
+    const side = document.getElementById('fpSidebar');
+    side.innerHTML = '';
+    const folderSvg = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>';
+    const driveSvg = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><rect x="2" y="13" width="20" height="8" rx="2"/><path d="M6 17h.01M10 17h.01"/><path d="M5.45 5.11 2 13h20l-3.45-7.89A2 2 0 0 0 16.76 4H7.24a2 2 0 0 0-1.79 1.11z"/></svg>';
+    const fileSvg = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>';
+    const curLow = (fpState.currentPath || '').toLowerCase();
+
+    if (fpState.places.length) {
+      const hdr = document.createElement('div');
+      hdr.className = 'fp-side-section';
+      hdr.textContent = tr('快捷位置');
+      side.appendChild(hdr);
+      for (const pl of fpState.places) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        const active = !fpState.isComputer && pl.path.toLowerCase() === curLow;
+        btn.className = `fp-side-item ${active ? 'active' : ''}`;
+        btn.title = pl.path;
+        btn.innerHTML = `${folderSvg}<span>${escapeHtml(tr(pl.labelKey))}</span>`;
+        btn.addEventListener('click', () => fpLoadPath(pl.path));
+        side.appendChild(btn);
+      }
+    }
+
+    const dHdr = document.createElement('div');
+    dHdr.className = 'fp-side-section';
+    dHdr.textContent = tr('此电脑');
+    side.appendChild(dHdr);
+    for (const d of fpState.drives) {
+      const btn = document.createElement('button');
+      btn.type = 'button';
+      const active = !fpState.isComputer && d.path.toLowerCase() === curLow;
+      btn.className = `fp-side-item ${active ? 'active' : ''}`;
+      const lbl = d.label ? `${d.label} (${d.letter})` : `${tr('本地磁盘')} (${d.letter})`;
+      btn.title = d.path;
+      btn.innerHTML = `${driveSvg}<span>${escapeHtml(lbl)}</span>`;
+      btn.addEventListener('click', () => fpLoadPath(d.path));
+      side.appendChild(btn);
+    }
+
+    // Entries list
+    const listEl = document.getElementById('fpList');
+    const emptyEl = document.getElementById('fpEmpty');
+    const vis = fpVisibleEntries();
+    listEl.innerHTML = '';
+    if (!vis.length) {
+      emptyEl.classList.remove('hidden');
+      emptyEl.textContent = fpState.errorCode === 'access_denied' ? tr('没有权限访问此目录') : tr('此目录下没有匹配的文件或文件夹');
+    } else {
+      emptyEl.classList.add('hidden');
+      const frag = document.createDocumentFragment();
+      const selLow = (fpState.selectedPath || '').toLowerCase();
+      for (const item of vis) {
+        const row = document.createElement('div');
+        const isSel = !!selLow && (item.path || '').toLowerCase() === selLow;
+        row.className = `fp-row ${isSel ? 'selected' : ''}`;
+        row.dataset.path = item.path;
+        row.dataset.isDir = item.isDir ? '1' : '0';
+        row.tabIndex = 0;
+        row.setAttribute('role', 'option');
+        row.setAttribute('aria-selected', isSel ? 'true' : 'false');
+        const icon = item.isDrive ? driveSvg : (item.isDir ? folderSvg : fileSvg);
+        const metaHtml = item.isDir
+          ? ''
+          : `<span class="fp-row-meta">${item.ext ? `<span class="fp-ext-pill mono">${escapeHtml(item.ext)}</span>` : ''}<span class="tabular">${escapeHtml(item.sizeText || '')}</span></span>`;
+        row.innerHTML = `
+          <div class="fp-row-main">
+            <span class="fp-row-icon ${item.isDir ? 'is-dir' : ''}">${icon}</span>
+            <span class="fp-row-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</span>
+          </div>
+          ${metaHtml}
+        `;
+        row.addEventListener('click', e => {
+          e.stopPropagation();
+          fpSelectEntry(item.path, item.isDir, item.name);
+        });
+        row.addEventListener('dblclick', e => {
+          e.stopPropagation();
+          if (item.isDir) {
+            fpLoadPath(item.path);
+          } else {
+            fpSelectEntry(item.path, false, item.name);
+            confirmFilePicker();
+          }
+        });
+        frag.appendChild(row);
+      }
+      listEl.appendChild(frag);
+    }
+  }
+
+  async function fpLoadPath(path) {
+    if (!window.pywebview || !window.pywebview.api || !window.pywebview.api.browse_fs) return;
+    const res = await window.pywebview.api.browse_fs(path, fpActiveExts(), fpState.mode);
+    if (!res || !res.ok) {
+      showToast('error', tr('路径不存在，请检查后重试'));
+      return;
+    }
+    fpState.isComputer = !!res.isComputer;
+    fpState.currentPath = res.path || '';
+    fpState.parentPath = res.parent || '';
+    fpState.selectedPath = '';
+    fpState.selectedIsDir = false;
+    fpState.searchText = '';
+    document.getElementById('fpFilterInput').value = '';
+    fpState.breadcrumbs = res.breadcrumbs || [];
+    fpState.places = res.places || [];
+    fpState.drives = res.drives || [];
+    fpState.entries = res.entries || [];
+    fpState.errorCode = res.errorCode || '';
+    renderFilePicker();
+    document.getElementById('fpListWrap').scrollTop = 0;
+  }
+
+  async function openInAppFilePicker(payload) {
+    rememberModalFocus();
+    fpState.open = true;
+    fpState.reqId = payload.reqId;
+    fpState.mode = payload.mode || 'open';
+    fpState.filters = Array.isArray(payload.filters) ? payload.filters : [];
+    fpState.filterIdx = 0;
+    fpState.searchText = '';
+    document.getElementById('fpFilterInput').value = '';
+    document.getElementById('fpFilenameInput').value = payload.saveFilename || '';
+    document.getElementById('filePickerBackdrop').classList.remove('hidden');
+    await fpLoadPath(payload.directory || '');
+    requestAnimationFrame(() => {
+      if (fpState.mode === 'save') {
+        const fn = document.getElementById('fpFilenameInput');
+        fn.focus();
+        fn.select();
+      } else {
+        document.getElementById('fpConfirmBtn').focus();
+      }
+    });
+  }
+
+  async function confirmFilePicker() {
+    if (!fpState.open) return;
+    if (fpState.mode === 'folder') {
+      const target = (fpState.selectedPath && fpState.selectedIsDir) ? fpState.selectedPath : fpState.currentPath;
+      if (!target || target === '__computer__') {
+        showToast('error', tr('路径不存在，请检查后重试'));
+        return;
+      }
+      await fpFinish({ cancelled: false, path: target });
+      return;
+    }
+
+    if (fpState.mode === 'open') {
+      if (fpState.selectedPath && fpState.selectedIsDir) {
+        await fpLoadPath(fpState.selectedPath);
+        return;
+      }
+      if (!fpState.selectedPath) {
+        showToast('info', tr('请先选择一个文件'));
+        return;
+      }
+      await fpFinish({ cancelled: false, path: fpState.selectedPath });
+      return;
+    }
+
+    // Save mode
+    const rawName = (document.getElementById('fpFilenameInput').value || '').trim();
+    if (!rawName) {
+      showToast('error', tr('请输入有效的文件名'));
+      return;
+    }
+    const baseDir = (fpState.selectedPath && fpState.selectedIsDir) ? fpState.selectedPath : fpState.currentPath;
+    const chk = await window.pywebview.api.check_save_target(baseDir, rawName, fpDefaultExt());
+    if (!chk || !chk.ok) {
+      showToast('error', tr(chk && chk.code === 'not_dir' ? '路径不存在，请检查后重试' : '请输入有效的文件名'));
+      return;
+    }
+    if (chk.exists) {
+      openModal({
+        title: tr('覆盖确认'),
+        message: tr('文件 {name} 已存在，是否覆盖？', { name: chk.filename }),
+        confirmText: tr('覆盖保存'),
+        danger: true,
+        onConfirm: async () => {
+          await fpFinish({ cancelled: false, path: chk.path });
+        },
+      });
+      return;
+    }
+    await fpFinish({ cancelled: false, path: chk.path });
+  }
+
   // --- Backend Event Bus ---
 
   window.__onBackendEvent = function(eventName, payload) {
-    if (eventName === 'state') {
+    if (eventName === 'file_picker_open') {
+      openInAppFilePicker(payload || {});
+    } else if (eventName === 'state') {
       applyIncomingState(payload, true);
     } else if (eventName === 'toast') {
       showToast(payload.type, payload.title, payload.detail);
@@ -5135,6 +6146,7 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
       }
       applyStaticI18n();
       render();
+      if (fpState.open) renderFilePicker();
     }
   }
 
@@ -5361,6 +6373,23 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
           }
         });
       });
+
+    document.getElementById('fpPathInput').addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        fpGoTypedPath();
+      }
+    });
+    document.getElementById('fpFilterInput').addEventListener('input', e => {
+      fpState.searchText = e.target.value;
+      renderFilePicker();
+    });
+    document.getElementById('fpFilenameInput').addEventListener('keydown', e => {
+      if (e.key === 'Enter') {
+        e.preventDefault();
+        confirmFilePicker();
+      }
+    });
   }
 
   // --- Smooth Dropzone Overlay (Python DOM 'drop' handles pywebviewFullPath) ---
@@ -5469,19 +6498,55 @@ HTML_TEMPLATE = r"""<!DOCTYPE html>
   document.addEventListener('keydown', e => {
     const coverModalOpen = !document.getElementById('coverModalBackdrop').classList.contains('hidden');
     const confirmModalOpen = !document.getElementById('modalBackdrop').classList.contains('hidden');
+    const fpOpen = fpState.open;
 
     if (e.key === 'Escape') {
+      if (confirmModalOpen) {
+        closeModal();
+        return;
+      }
       if (coverModalOpen) {
         closeCoverLightbox();
         return;
       }
-      if (confirmModalOpen) {
-        closeModal();
+      if (fpOpen) {
+        cancelFilePicker();
         return;
       }
     }
 
     if (coverModalOpen || confirmModalOpen) return;
+
+    if (fpOpen) {
+      const tag = document.activeElement?.tagName || '';
+      const inFpInput = ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag);
+      if (!inFpInput && e.key === 'Backspace' && fpState.parentPath) {
+        e.preventDefault();
+        fpGoUp();
+      } else if (!inFpInput && (e.key === 'ArrowDown' || e.key === 'ArrowUp')) {
+        const vis = fpVisibleEntries();
+        if (!vis.length) return;
+        e.preventDefault();
+        const selLow = (fpState.selectedPath || '').toLowerCase();
+        let idx = vis.findIndex(x => (x.path || '').toLowerCase() === selLow);
+        if (idx < 0) idx = e.key === 'ArrowDown' ? 0 : vis.length - 1;
+        else idx = Math.max(0, Math.min(vis.length - 1, idx + (e.key === 'ArrowDown' ? 1 : -1)));
+        const next = vis[idx];
+        if (next) {
+          fpSelectEntry(next.path, next.isDir, next.name);
+          const rowEl = document.getElementById('fpList').children[idx];
+          if (rowEl) rowEl.scrollIntoView({ block: 'nearest' });
+        }
+      } else if (!inFpInput && e.key === 'Enter' && fpState.selectedPath) {
+        const activeId = document.activeElement?.id || '';
+        if (activeId !== 'fpConfirmBtn' && activeId !== 'fpNativeBtn') {
+          e.preventDefault();
+          if (fpState.selectedIsDir) fpLoadPath(fpState.selectedPath);
+          else confirmFilePicker();
+        }
+      }
+      return;
+    }
 
     const tag = document.activeElement?.tagName || '';
     const inEditable = ['INPUT', 'TEXTAREA', 'SELECT'].includes(tag);

@@ -1,1 +1,2 @@
-*.bat binary
+*.bat -text
+*.cmd -text

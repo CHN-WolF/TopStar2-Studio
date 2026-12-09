@@ -1,4 +1,4 @@
-[中文](封面要求.md) | **English**
+[中文](封面要求.md) | **English** · [← Back to README](README_EN.md)
 
 # TopStar2 Studio Cover Requirements
 
