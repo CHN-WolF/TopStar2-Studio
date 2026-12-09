@@ -11,14 +11,6 @@
 
 Double-click [`TopStar2 Studio.bat`](../TopStar2%20Studio.bat) for **100% offline setup** and launch, or drop a `.pak` / `.assetbundle` directly onto the launcher icon or the open app window.
 
-## Documentation
-
-| Guide | Audience | Overview |
-| :--- | :--- | :--- |
-| [README_EN.md](README_EN.md) (this file) | All Users | Project overview, key features, requirements, 3-step quick start, layout, and CLI |
-| [USER_GUIDE.md](USER_GUIDE.md) | Desktop Users | Offline setup, interface controls & shortcuts, cover specs, QPS↔XML tools, and troubleshooting |
-| [中文文档](README.md) | 中文用户 | 中文项目首页与完整使用教程 |
-
 ---
 
 ## Key Features

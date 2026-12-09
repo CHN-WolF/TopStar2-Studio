@@ -11,14 +11,6 @@
 
 双击根目录的 [`TopStar2 Studio.bat`](../TopStar2%20Studio.bat) 即可完成**全离线依赖自检**并启动桌面端，也支持将 `.pak` / `.assetbundle` 直接拖放到脚本图标或应用窗口中打开。
 
-## 文档导航
-
-| 文档 | 面向读者 | 内容概要 |
-| :--- | :--- | :--- |
-| [README.md](README.md)（本文） | 所有用户 | 项目概览、核心特性、环境要求、3 步快速开始、目录结构与命令速查 |
-| [使用教程.md](使用教程.md) | 桌面端用户 | 离线初始化、界面按钮与快捷键、封面制作规格、QPS↔XML 转换及全部排错 |
-| [English Documentation](README_EN.md) | International Users | English portal README and complete User Guide |
-
 ---
 
 ## 核心特性
