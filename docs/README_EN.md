@@ -7,19 +7,13 @@
 ![UI](https://img.shields.io/badge/UI-PyWebView%20(WebView2)-1E88E5?style=flat-square)
 ![Game](https://img.shields.io/badge/Game-TopStar2%20PAK%20%2F%20QPS-9C27B0?style=flat-square)
 
-A visual song-pack (`.pak` / `.assetbundle`) editor and chart converter desktop tool for **Windows TopStar 2 players and chart authors**. Double-click <a href="../TopStar2%20Studio.bat"><code>TopStar2 Studio.bat</code></a> in the repository root for 100% offline environment verification and silent GUI launch, or drop a song archive directly onto the launcher or open window.
+A visual song-pack (`.pak` / `.assetbundle`) editor and chart converter desktop tool for **Windows TopStar 2 players and chart authors**, built to solve common pain points:
 
----
+- **Pack & chart editing pain points**: Manually unpacking, modifying, and repacking `.pak` / `.assetbundle` archives is tedious and risks missing `preview_<song>.pak` or breaking encryption; `DP_TOOL` `.qps` charts and TopStar 2 `.xml` charts are incompatible, making manual BlueLine curve redrawing slow and error-prone.
+- **Cover & audio validation pain points**: Wrong PNG dimensions or overwriting compressed textures can break in-game loading, while some packed audio tracks cannot be previewed easily.
+- **Desktop & offline setup pain points**: Native Windows file dialogs suffer from drag lag on high-refresh-rate Windows 10 systems with 1000Hz mice, and installing Python plus GUI/crypto dependencies often fails on offline machines.
 
-## Problems Solved
-
-| Audience/Scenario | Common Pain Point | How This Tool Solves It |
-| :--- | :--- | :--- |
-| **Chart Authors** | Manually unpacking, editing, and repacking `.pak` / `.assetbundle` files is tedious and risks missing `preview_<song>.pak` or corrupting encryption | **All-in-One Lossless Editing & Auto-Pairing**: Automatically pairs the sibling preview pack on open and writes back incrementally, only rewriting the preview pack when preview data actually changed |
-| **DP Chart Porting** | `DP_TOOL` `.qps` charts and TopStar 2 `.xml` charts are incompatible, making manual BlueLine curve redrawing slow and error-prone | **Batch QPS ↔ XML Conversion**: Drag and drop files or folders to convert in batches, automatically matching and restoring 39 `BlueLine` curve templates |
-| **Cover & Audio Swaps** | Wrong cover dimensions or overwriting compressed textures can break in-game loading, while some audio tracks cannot be previewed easily | **Strict Cover Validation + Dual-Engine Audio**: Verifies exact PNG dimensions and blocks compressed-texture replacement; previews audio natively via Edge WebView2 with automatic fallback to bundled `ffplay.exe` |
-| **High-Refresh Windows 10** | Native Windows file dialogs suffer from window drag lag on high-refresh-rate displays paired with 1000Hz mice | **Zero-Lag Built-in File & Folder Picker**: Defaults to an in-app picker with auto-detected `TopStar2 Music` shortcut while keeping a `System Dialog…` fallback |
-| **Offline Environments** | Installing Python and native GUI/crypto packages often fails on offline or restricted machines | **100% Offline Bundle**: Ships Python 3.14 / 3.15 installers and all required `.whl` packages inside `程序/` for zero-network setup |
+Double-click <a href="../TopStar2%20Studio.bat"><code>TopStar2 Studio.bat</code></a> in the repository root for 100% offline environment verification and silent GUI launch, or drop a song archive directly onto the launcher or open window.
 
 ---
 
@@ -35,8 +29,8 @@ A visual song-pack (`.pak` / `.assetbundle`) editor and chart converter desktop 
 - **Drag-and-Drop QPS ↔ XML Batch Tools**: Drop `.qps` or `.xml` files or folders onto the converter scripts for batch processing, restoring 39 `BlueLine` curve templates automatically when converting XML back to QPS.
 
 ### Desktop Experience & Offline Bundle: Zero-Lag Picker & Zero-Network Setup
-- **Zero-Lag Built-in File & Folder Picker**: Features Quick Access, auto-detected `TopStar2 Music` shortcut, clickable breadcrumbs, editable path bar, live filename filtering, overwrite confirmation, and a `System Dialog…` fallback button.
-- **Turnkey Bilingual Dual-Theme App**: Launches silently via `pythonw.exe` with live `中文 / EN` and Light/Dark theme persistence; every runtime installer and wheel is bundled offline inside `程序/`.
+- **Zero-Lag Built-in File & Folder Picker**: Bypasses native dialog drag lag on high-refresh / 1000Hz Windows 10 setups with Quick Access, auto-detected `TopStar2 Music` shortcut, clickable breadcrumbs, editable path bar, live filename filtering, overwrite confirmation, and a `System Dialog…` fallback button.
+- **Turnkey Bilingual App & 100% Offline Bundle**: Launches silently via `pythonw.exe` with live `中文 / EN` and Light/Dark theme persistence; ships Python 3.14 / 3.15 installers and all required `.whl` dependencies offline inside `程序/`.
 
 ---
 
